@@ -5,7 +5,7 @@ import re
 
 # Boot file version. Increment when the boot script template changes.
 # The installer checks this to decide if Repair needs to re-run this script.
-BOOT_VERSION = 2
+BOOT_VERSION = 3
 
 p = "/etc/supervisor/conf.d/lampy.conf"
 c = open(p).read()
@@ -101,13 +101,20 @@ chmod 2775 /var/run/postgresql
 ln -sf /usr/lib/postgresql/16/bin/postgres /usr/local/bin/postgres
 ln -sf /usr/lib/postgresql/16/bin/pg_ctl /usr/local/bin/pg_ctl
 ln -sf /usr/lib/postgresql/16/bin/initdb /usr/local/bin/initdb
-# Already running? Nothing to do.
-if supervisorctl -c /etc/supervisor/conf.d/lampy.conf status >/dev/null 2>&1; then
-    :
-else
-    # Start as a daemon (nodaemon=false in lampy.conf for WSL).
-    supervisord -c /etc/supervisor/conf.d/lampy.conf
-fi
+# Already running? Nothing to do. The check-and-start sequence runs
+# under an flock guard (v3): without it, two overlapping runs can both
+# see supervisord absent and both start one (live incident 2026-09-29).
+# The daemonized supervisord closes the lock fd (200>&-) so it does
+# not hold the lock for its lifetime.
+(
+    flock -w 30 200 || exit 1
+    if supervisorctl -c /etc/supervisor/conf.d/lampy.conf status >/dev/null 2>&1; then
+        :
+    else
+        # Start as a daemon (nodaemon=false in lampy.conf for WSL).
+        supervisord -c /etc/supervisor/conf.d/lampy.conf 200>&-
+    fi
+) 200>/var/run/lampy-boot.lock
 # Keep the distro alive for the scheduled task; the installer omits this
 # argument so its wsl invocation returns instead of hanging.
 if [ "$1" = "keepalive" ]; then
