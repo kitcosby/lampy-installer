@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Uninstall Lampy: remove WSL distro, scheduled task, and install directory.
+    Uninstall Lampy: remove WSL distro, scheduled tasks, and install directory.
 .DESCRIPTION
     Per-user uninstall (no admin required). Only removes the scheduled task
     if it belongs to the distro being uninstalled (checked via the task's
@@ -37,6 +37,18 @@ if ($task) {
     }
 } else {
     Write-Output "Scheduled task '$TaskName' not found; skipping."
+}
+
+# Companion boot tasks (LampyStackBoot, LampyNetRebind) have no distro name
+# in their action arguments (it lives inside run-hidden.vbs), so the check
+# above can't scope them. Their names are Lampy-specific and everything they
+# point at is removed by this uninstall, so remove them whenever present.
+foreach ($extraTask in @("LampyStackBoot", "LampyNetRebind")) {
+    if (Get-ScheduledTask -TaskName $extraTask -ErrorAction SilentlyContinue) {
+        Write-Output "Removing scheduled task '$extraTask'..."
+        Stop-ScheduledTask -TaskName $extraTask -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $extraTask -Confirm:$false -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Output "Unregistering WSL distro '$DistroName'..."
