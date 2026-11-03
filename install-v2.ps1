@@ -14,7 +14,9 @@
       7b. Sets up forum database (role, schema) and patches supervisor config
       8. Stores password in locked file (/root/.lampy-secrets, 600 perms)
       9. Configures supervisord for ollama/apache2/codeserver; postgres via pg_ctl
-      10. Registers Scheduled Task for boot startup
+      10. Registers Scheduled Tasks for boot startup (the logon task; the
+        pre-sign-in LampyStackBoot + LampyNetRebind tasks are an OPTIONAL
+        update, registered only with -WithBootTasks or an interactive yes)
       11. Verifies all services are responding
     Idempotent: safe to re-run. Runs per-user (no elevation needed).
 #>
@@ -25,7 +27,8 @@ param(
     [string]$ReleaseTag = "",
     [string]$DownloadDir = "",
     [string]$InstallMode = "fresh",
-    [string]$FallbackManifest = ""
+    [string]$FallbackManifest = "",
+    [switch]$WithBootTasks
 )
 
 $ErrorActionPreference = "Continue"
@@ -530,6 +533,93 @@ if ($isAdmin) {
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
     -Principal $principal -Settings $settings -Force | Out-Null
 Write-Output "Scheduled task '$taskName' registered."
+
+# --- Pre-sign-in boot recovery (added 2026-11-02, optional update since
+# 2026-11-03; definitions captured from the live tasks verified on the
+# 2026-11-01 cold-start test) ---
+# LampyStackBoot brings the stack up at boot BEFORE anyone signs in, using an
+# S4U logon for the installing user (no stored password, no sign-in needed).
+# It runs lampy-stack-start.sh hidden via run-hidden.vbs: PostgreSQL first
+# (pg_ctl; the script stands down if postgres is already running), then
+# supervisord in foreground keepalive, which holds the WSL distro open.
+# OPTIONAL UPDATE (Kit 2026-11-03): the two pre-sign-in tasks below are
+# not part of the base install. They register only with -WithBootTasks,
+# or when the person running the installer answers yes here. Re-running
+# this installer later with -WithBootTasks adds them to an existing
+# install; uninstall.ps1 removes them either way.
+$installBootTasks = $WithBootTasks.IsPresent
+if (-not $installBootTasks) {
+    $ans = Read-Host "Optional update: also register the pre-sign-in boot tasks (LampyStackBoot + LampyNetRebind) so Lampy starts before anyone signs in? [y/N]"
+    $installBootTasks = ($ans -match '^(y|yes)$')
+}
+if (-not $installBootTasks) {
+    Write-Output "Skipping the optional pre-sign-in boot tasks (re-run with -WithBootTasks to add them)."
+} else {
+$stackScript = Join-Path $PSScriptRoot "lampy-stack-start.sh"
+if (-not (Test-Path $stackScript)) {
+    $stackUrl = "https://raw.githubusercontent.com/kitcosby/lampy-installer/$wantTag/lampy-stack-start.sh"
+    Write-Output "lampy-stack-start.sh not found locally; downloading from $stackUrl ..."
+    try {
+        Invoke-WebRequest -Uri $stackUrl -OutFile $stackScript -UseBasicParsing -TimeoutSec 60
+    } catch {
+        throw "lampy-stack-start.sh not found at $stackScript and download failed: $($_.Exception.Message)"
+    }
+    if (-not (Test-Path $stackScript)) { throw "lampy-stack-start.sh download failed silently." }
+    Write-Output "Downloaded lampy-stack-start.sh."
+}
+Get-Content -Path $stackScript -Raw | wsl -d $DistroName -u root -- bash -c "cat > /usr/local/bin/lampy-stack-start.sh && chmod +x /usr/local/bin/lampy-stack-start.sh"
+if ($LASTEXITCODE -ne 0) { throw "Failed to copy lampy-stack-start.sh into distro" }
+
+# Hidden launcher for the boot task (window style 0 = no console window).
+$vbsPath = Join-Path $InstallDir "run-hidden.vbs"
+Set-Content -Path $vbsPath -Encoding ASCII -Value `
+    "CreateObject(""Wscript.Shell"").Run ""wsl.exe -d $DistroName -u root /usr/local/bin/lampy-stack-start.sh"", 0, False"
+
+# Shared principal/settings for both pre-sign-in tasks: installing user, S4U,
+# highest available; runs on battery, hidden, a second firing while one is
+# already running is ignored (IgnoreNew).
+$bootPrincipal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -RunLevel Highest
+
+$bootAction = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$vbsPath`""
+$bootTrigger = New-ScheduledTaskTrigger -AtStartup
+$bootSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable -Hidden -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+Unregister-ScheduledTask -TaskName "LampyStackBoot" -Confirm:$false -ErrorAction SilentlyContinue
+Register-ScheduledTask -TaskName "LampyStackBoot" -Action $bootAction -Trigger $bootTrigger `
+    -Principal $bootPrincipal -Settings $bootSettings -Force `
+    -Description "Lampy stack at boot - S4U logon, no stored password" | Out-Null
+Write-Output "Scheduled task 'LampyStackBoot' registered."
+
+# LampyNetRebind: two minutes after boot, re-apply the Tailscale-to-WSL
+# portproxy rule. IP Helper does not reliably bind the listener at boot;
+# delete+add forces the bind so the splash page stays reachable before
+# sign-in. The script asks Tailscale for the machine's CURRENT tailnet IP
+# (no hardcoded address); if Tailscale returns nothing, there is no tailnet
+# listener to bind and the script exits quietly.
+$rebindPath = Join-Path $InstallDir "rebind-portproxy.cmd"
+$rebindCmd = @'
+@echo off
+rem Re-bind the Tailscale-to-WSL portproxy listener (IP Helper does not
+rem reliably bind it at boot). Asks Tailscale for the current tailnet IP.
+set TSIP=
+for /f "delims=" %%I in ('"C:\Program Files\Tailscale\tailscale.exe" ip -4 2^>nul') do set TSIP=%%I
+if "%TSIP%"=="" exit /b 0
+netsh interface portproxy delete v4tov4 listenport=80 listenaddress=%TSIP% >nul 2>&1
+netsh interface portproxy add v4tov4 listenport=80 listenaddress=%TSIP% connectport=80 connectaddress=127.0.0.1 >nul 2>&1
+'@
+Set-Content -Path $rebindPath -Encoding ASCII -Value $rebindCmd
+
+$rebindAction = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$rebindPath`""
+$rebindTrigger = New-ScheduledTaskTrigger -AtStartup
+$rebindTrigger.Delay = "PT2M"
+$rebindSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable -Hidden -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+Unregister-ScheduledTask -TaskName "LampyNetRebind" -Confirm:$false -ErrorAction SilentlyContinue
+Register-ScheduledTask -TaskName "LampyNetRebind" -Action $rebindAction -Trigger $rebindTrigger `
+    -Principal $bootPrincipal -Settings $rebindSettings -Force `
+    -Description "Re-applies the Tailscale-to-WSL portproxy rule two minutes after boot so the Lampy splash page stays reachable before sign-in. IP Helper does not reliably bind the listener at boot; delete+add forces the bind. The script asks Tailscale for the current tailnet IP." | Out-Null
+Write-Output "Scheduled task 'LampyNetRebind' registered."
+} # end optional pre-sign-in boot tasks
 
 Write-Step "6/6 Starting Lampy and verifying"
 wsl -d $DistroName -u root -- supervisorctl -c /etc/supervisor/conf.d/lampy.conf shutdown 2>$null | Out-Null
