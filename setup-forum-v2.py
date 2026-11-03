@@ -4,6 +4,9 @@ Called by install-v2.ps1 after the database is built. Does:
 1. Patches /etc/supervisor/conf.d/lampy.conf:
    - Adds [unix_http_server], [supervisorctl], [rpcinterface:supervisor] if missing
    - Adds [program:forum] if missing
+   - Replaces a legacy single [program:pgai-worker] with the two split
+     workers [program:pgai-worker-rtheory] / [program:pgai-worker-bible]
+     (rtheory and bible embed separately; definitions as on the live stack)
 2. Creates the 'forum' PostgreSQL role with a generated password
 3. Loads /opt/forum/schema.sql into the forum database
 4. Generates FORUM_SECRET_KEY
@@ -76,7 +79,41 @@ stderr_logfile=/var/log/supervisor/bible_err.log
         conf = conf.rstrip() + "\n" + bible_prog
         changed = True
         print("Added [program:bible]")
-    
+
+    # pgai vectorizer workers: the live stack runs two split workers
+    # (rtheory and bible embed separately, Kit 2026-10-10) instead of the
+    # image's legacy single [program:pgai-worker]. Remove the legacy
+    # section if present, then ensure both split sections exist.
+    if '[program:pgai-worker]' in conf:
+        conf = re.sub(r'\[program:pgai-worker\].*?(?=\n\[|\Z)', '', conf,
+                      flags=re.S).rstrip() + "\n"
+        changed = True
+        print("Removed legacy [program:pgai-worker]")
+
+    if '[program:pgai-worker-rtheory]' not in conf:
+        rtheory_prog = """
+[program:pgai-worker-rtheory]
+command=/usr/local/bin/pgai vectorizer worker -d postgresql://postgres@127.0.0.1:5432/rtheory --poll-interval 5m
+autorestart=true
+stdout_logfile=/var/log/supervisor/pgai-worker-rtheory.log
+stderr_logfile=/var/log/supervisor/pgai-worker-rtheory_err.log
+"""
+        conf = conf.rstrip() + "\n" + rtheory_prog
+        changed = True
+        print("Added [program:pgai-worker-rtheory]")
+
+    if '[program:pgai-worker-bible]' not in conf:
+        bible_worker_prog = """
+[program:pgai-worker-bible]
+command=/usr/local/bin/pgai vectorizer worker -d postgresql://postgres@127.0.0.1:5432/bible --poll-interval 5m
+autorestart=true
+stdout_logfile=/var/log/supervisor/pgai-worker-bible.log
+stderr_logfile=/var/log/supervisor/pgai-worker-bible_err.log
+"""
+        conf = conf.rstrip() + "\n" + bible_worker_prog
+        changed = True
+        print("Added [program:pgai-worker-bible]")
+
     if changed:
         # Backup
         with open(SUPERVISOR_CONF + ".bak", "w") as f:
