@@ -1,9 +1,12 @@
 Living document — update these diagrams when adding features.
+
 # lampy-installer — Architecture
 
 Windows installer for the Lampy WSL stack. The repo holds the PowerShell install/uninstall scripts, the NSIS wrapper definitions, the chunk manifest, and build-time helpers. It has no runtime application of its own: `install.ps1` is the product, and it performs a one-shot install of the Lampy system image as a WSL2 distro named `lampy`, then configures it and registers a Windows boot task.
 
-**2026-10-24 revision — installer v2 is now the production installer.** `install-v2.ps1` (added 2026-10-05, README rewritten for v2.0.0 on 2026-10-07) supersedes the v1 flow described in sections 1–2 for fresh installs: 14 chunks under the v2 manifest shape, a password prompted securely twice with no default and no bypass flag, a client-side from-source database build (`build-database.sh`), forum setup (`setup-forum-v2.py`), and a Bible-website refresh fetched from `kitcosby/bible-project`. The v1 processes are retained below because `install.ps1` remains in the repo; the v2-only processes are numbered 9.0–11.0 in the DFD, and the ERD now describes the v2 manifest.
+**2026-11-07 revision — pre-sign-in boot tasks, flock-guarded boot, split pgai workers.** Three changes since the 2026-10-24 revision, all in the v2 flow: (1) an OPTIONAL pre-sign-in boot recovery update (added 2026-11-02, made optional 2026-11-03 on Kit's ruling): `install-v2.ps1` step 10 registers two extra Windows scheduled tasks — `LampyStackBoot` (at startup, S4U logon for the installing user, runs the new `lampy-stack-start.sh` hidden via `run-hidden.vbs`: PostgreSQL first via `pg_ctl`, standing down if PostgreSQL is already running, then `lampy-boot.sh keepalive` holding the distro open) and `LampyNetRebind` (at startup + 2 minutes, re-applies the Tailscale-to-WSL portproxy rule for port 80 using the machine's current tailnet IP) — only with `-WithBootTasks` or an interactive yes; `uninstall.ps1` removes both tasks whenever present. The task definitions were captured from the live tasks verified on the 2026-11-01 cold-start test. (2) `wsl-envfix.py` is now `BOOT_VERSION = 3`: the `lampy-boot.sh` template it writes runs its check-and-start sequence under an `flock` guard, so two overlapping boot runs cannot both start supervisord (live incident 2026-09-29). (3) `setup-forum-v2.py` now replaces a legacy single supervisor program `pgai-worker` with the two split workers `pgai-worker-rtheory` and `pgai-worker-bible` (the R Theory and Bible corpora embed separately; definitions as on the live stack).
+
+**2026-10-24 revision — installer v2 is now the production installer.** `install-v2.ps1` (added 2026-10-05, README rewritten for v2.0.0 on 2026-10-07) supersedes the v1 flow described in sections 1–2 for fresh installs: 14 chunks under the v2 manifest shape, a password prompted securely twice with no default and no bypass flag, a client-side from-source database build (`build-database.sh`), forum setup (`setup-forum-v2.py`), and a Bible-website refresh fetched from `kitcosby/bible-project`. The v1 processes are retained below because `install.ps1` remains in the repo; the v2-only processes are numbered 9.0–12.0 in the DFD, and the ERD now describes the v2 manifest.
 
 The install is **per-user**: no elevation is required. Elevation matters only for the one-time WSL feature enablement (if WSL is missing, the script throws and tells the user to re-run once as administrator, enable WSL, reboot, and re-run normally). When run elevated, the boot task is registered at-startup as SYSTEM (previous behavior); the normal per-user path registers an at-logon task as the installing user. WSL distros are per-user (registered under HKCU), so an elevated SYSTEM task would not see the user's distro.
 
@@ -15,12 +18,13 @@ flowchart
     E2["GitHub (Releases, API, raw content)"]
     E3["Windows OS (WSL, Task Scheduler)"]
     E4["kitcosby/bible-project repository"]
+    E5["Tailscale CLI on the target machine"]
 
     subgraph SYS["Lampy installer — system boundary"]
         S("0 Lampy installer")
     end
 
-    E1 -->|"install parameters (InstallDir, DistroName, TarballPath, InstallMode)"| S
+    E1 -->|"install parameters (InstallDir, DistroName, TarballPath, InstallMode, WithBootTasks)"| S
     S -->|"progress output, install.log, and generated passwords (shown once)"| E1
     E1 -->|"uninstall request with YES confirmation"| S
     S -->|"uninstall progress"| E1
@@ -30,6 +34,8 @@ flowchart
     E2 -->|"manifest with 14 chunk descriptors (v2) or 7 chunk descriptors (v1)"| S
     S -->|"chunk download requests (HTTP Range resume, 3 retries)"| E2
     E2 -->|"image chunks (14 in v2, 7 in v1)"| S
+    S -->|"lampy-stack-start.sh fetch when not bundled (v2, optional boot tasks)"| E2
+    E2 -->|"lampy-stack-start.sh script"| S
     S -->|"Bible website file requests (app_v2.py, papyrus-tile.png)"| E4
     E4 -->|"current Bible website files"| S
     S -->|"distro import / unregister requests"| E3
@@ -38,8 +44,12 @@ flowchart
     E3 -->|"WSL availability"| S
     S -->|"boot-task registration / removal request"| E3
     E3 -->|"task registration state"| S
+    S -->|"optional pre-sign-in boot-task registration / removal request (LampyStackBoot, LampyNetRebind)"| E3
+    E3 -->|"pre-sign-in boot-task registration state"| S
     S -->|"boot-script start request and service-probe commands"| E3
     E3 -->|"service probe results"| S
+    S -->|"current tailnet IPv4 query (tailscale ip -4, from the rebind script)"| E5
+    E5 -->|"current tailnet IPv4 address"| S
 ```
 
 ## 2. Level-1 data flow diagram
@@ -49,6 +59,8 @@ flowchart
     E1["End user on Windows"]
     E2["GitHub (Releases, API, raw content)"]
     E3["Windows OS (WSL, Task Scheduler)"]
+    E4["kitcosby/bible-project repository"]
+    E5["Tailscale CLI on the target machine"]
     P1("1.0 Check pre-flight requirements")
     P2("2.0 Fetch chunk manifest")
     P3("3.0 Download, verify, and reassemble image")
@@ -60,9 +72,11 @@ flowchart
     P9("9.0 Build database from source (v2)")
     P10("10.0 Set up forum database (v2)")
     P11("11.0 Refresh Bible website (v2)")
+    P12("12.0 Register optional pre-sign-in boot tasks (v2)")
     D1[("D1 Download cache")]
     D2[("D2 Lampy WSL distro")]
     D3[("D3 Locked-down secrets files in distro")]
+    D4[("D4 Windows install-directory artifacts (run-hidden.vbs, rebind-portproxy.cmd)")]
     E1 -->|"install request with parameters"| P1
     P1 -->|"WSL availability probe"| E3
     E3 -->|"WSL availability"| P1
@@ -89,7 +103,7 @@ flowchart
     P4 -->|"imported or existing distro"| P5
     P5 -->|"boot-file version check"| D2
     D2 -->|"existing boot-file version"| P5
-    P5 -->|"wsl-envfix.py invocation"| D2
+    P5 -->|"wsl-envfix.py invocation (BOOT_VERSION 3, flock-guarded boot script)"| D2
     P5 -->|"password prompts"| E1
     E1 -->|"typed passwords"| P5
     P5 -->|"generated passwords (shown once)"| E1
@@ -99,7 +113,7 @@ flowchart
     E3 -->|"task registration state"| P6
     P6 -->|"task registration notice"| E1
     P6 -->|"boot task and distro handle"| P7
-    P7 -->|"lampy-boot.sh start"| D2
+    P7 -->|"lampy-boot.sh start (flock-guarded)"| D2
     P7 -->|"probe commands (pg_isready, curl)"| D2
     D2 -->|"probe results"| P7
     P7 -->|"ready URLs"| E1
@@ -111,7 +125,7 @@ flowchart
     P9 -->|"built database stack"| P10
     P10 -->|"setup-forum-v2.py fetch when not bundled"| E2
     E2 -->|"setup-forum-v2.py script"| P10
-    P10 -->|"forum role, schema, and supervisor program"| D2
+    P10 -->|"forum role, schema, supervisor program, and split pgai workers (pgai-worker-rtheory, pgai-worker-bible)"| D2
     P10 -->|"forum secrets (600, root only)"| D3
     P5 -->|"service password (typed twice, v2)"| D3
     P10 -->|"forum configured"| P11
@@ -119,20 +133,34 @@ flowchart
     E4 -->|"app_v2.py and papyrus-tile.png files"| P11
     P11 -->|"refreshed website files in /opt/bible/website"| D2
     P11 -->|"configured distro"| P6
+    P11 -->|"configured distro"| P12
+    E1 -->|"boot-task opt-in (-WithBootTasks switch or interactive yes)"| P12
+    P12 -->|"lampy-stack-start.sh fetch when not bundled"| E2
+    E2 -->|"lampy-stack-start.sh script"| P12
+    P12 -->|"lampy-stack-start.sh installed at /usr/local/bin in the distro"| D2
+    P12 -->|"run-hidden.vbs and rebind-portproxy.cmd files"| D4
+    P12 -->|"LampyStackBoot and LampyNetRebind registration commands (S4U principal, at startup; NetRebind delayed 2 minutes)"| E3
+    E3 -->|"pre-sign-in task registration state"| P12
+    D4 -->|"rebind-portproxy.cmd executed at boot by the LampyNetRebind task"| E3
+    E3 -->|"current tailnet IPv4 query (tailscale ip -4, from the rebind script)"| E5
+    E5 -->|"current tailnet IPv4 address"| E3
+    P12 -->|"pre-sign-in boot tasks registered (or skipped) notice"| E1
     E1 -->|"uninstall request"| P8
     P8 -->|"uninstall warning"| E1
     E1 -->|"YES confirmation"| P8
     P8 -->|"task command-line check"| E3
     E3 -->|"task command line"| P8
     P8 -->|"stop and unregister task (only if -d DistroName matches)"| E3
+    P8 -->|"LampyStackBoot and LampyNetRebind stop and unregister commands (whenever present)"| E3
     P8 -->|"wsl --unregister command"| E3
     P8 -->|"install directory removal"| D1
+    P8 -->|"install directory removal"| D4
     P8 -->|"uninstall progress"| E1
 ```
 
 ## 3. Entity–relationship diagram
 
-No persistent application data model was observed: the repo has no schema, migration, model file, or config table — only scripts, manifests, and NSIS definitions. The only structured data definition in the repo is the chunk manifest, a download descriptor. This ERD describes that file's structure, not a managed data model. Runtime state (the WSL virtual disk, the scheduled task) lives in Windows/WSL, outside the repo.
+No persistent application data model was observed: the repo has no schema, migration, model file, or config table — only scripts, manifests, and NSIS definitions. The only structured data definition in the repo is the chunk manifest, a download descriptor. This ERD describes that file's structure, not a managed data model. Runtime state (the WSL virtual disk, the scheduled tasks — now including the optional LampyStackBoot and LampyNetRebind pre-sign-in tasks) lives in Windows/WSL, outside the repo.
 
 ```mermaid
 erDiagram
@@ -170,15 +198,20 @@ erDiagram
 - OBSERVED (lampy-slim.nsi): the current wrapper — `PRODUCT_VERSION "1.1.10"`, `RequestExecutionLevel user`, `InstallDir $LOCALAPPDATA\Lampy`, permanent `DOWNLOAD_DIR $LOCALAPPDATA\Lampy\download`; bundles exactly `install.ps1`, `uninstall.ps1`, `manifest.json`, `wsl-envfix.py`, `set-passwords.py`; detects an existing virtual disk and offers Yes=Reinstall / No=Repair / Cancel; runs install.ps1 via `nsExec::ExecToLog` with `-InstallMode`; writes per-user Start Menu shortcuts and an HKCU uninstall registry entry. The older `lampy.nsi` (PRODUCT_VERSION 1.0.0, `RequestExecutionLevel admin`, 30 GB single-file payload) is superseded.
 - OBSERVED (verify-bundle.py): build-time guard that parses install.ps1/uninstall.ps1 for every `Join-Path $PSScriptRoot "<name>"` reference and asserts each file is in the staging dir and the NSIS `File` list — the check that would have caught v1.1.1 shipping without `wsl-envfix.py`.
 - OBSERVED (set-passwords.py): reads JSON from the `__CONFIG_B64__` placeholder (base64, filled by install.ps1 before piping over stdin); writes each password as exactly one `environment=` line in its supervisor program section.
-- OBSERVED (wsl-envfix.py): `BOOT_VERSION = 2`; idempotent WSL adaptations (postgres PATH/PGDATA, supervisor RPC sections, boot script); password-related environment is owned by set-passwords.py, not this script.
-- INFERRED: the DFD groups the scripts' linear numbered phases into 8 processes; the grouping is my synthesis. Install parameters (`InstallDir`, `DistroName`, `TarballPath`, `ReleaseTag`, `DownloadDir`, `InstallMode`, `FallbackManifest`) are the process inputs.
+- OBSERVED (wsl-envfix.py): `BOOT_VERSION = 2`; idempotent WSL adaptations (postgres PATH/PGDATA, supervisor RPC sections, boot script); password-related environment is owned by set-passwords.py, not this script. **Superseded in part by the 2026-11-07 bullet below: BOOT_VERSION is now 3.**
+- INFERRED: the DFD groups the scripts' linear numbered phases into processes; the grouping is my synthesis. Install parameters (`InstallDir`, `DistroName`, `TarballPath`, `ReleaseTag`, `DownloadDir`, `InstallMode`, `FallbackManifest`, `WithBootTasks`) are the process inputs.
 - INFERRED: the "End user on Windows" runs the NSIS `Lampy-Setup.exe` GUI or the raw scripts; the NSIS choice dialog maps to `-InstallMode fresh|repair|reinstall`.
 - OBSERVED (`install-v2.ps1` header, commits e89bbf74 / c51d82bf / dfb0f202, 2026-10-05/06): v2.0 flow in 11 steps — secure typed-twice password prompt (no default, no bypass flag; the well-known weak default is rejected), WSL2 enablement, download of 14 chunks from GitHub Releases (`kitcosby/lampy-installer`), chunk-hash and assembled-tarball verification, distro import, `build-database.sh` database build, cluster init and extensions, forum setup (step 7b), password stored in the locked file `/root/.lampy-secrets` (600), supervisord configuration (postgres via `pg_ctl`), boot Scheduled Task registration, and service verification. Idempotent, per-user.
-- OBSERVED (`manifest.json` at HEAD, v2.0.0): `{base_url: https://github.com/kitcosby/lampy-installer/releases/download/v2.0.0, version: v2.0.0, chunks: 14 entries}` — each chunk uses the `file` key (`lampy-new.tar.part-aa` … `part-an`, 943,718,400 bytes each except the last at 827,123,712) with `sha256` and `size`; there is NO `tarball` block — install-v2 derives the tarball name (`lampy-new.tar`) and size from the chunk list (Option B parser, commit dfb0f202). This supersedes the v1 manifest shape (7 chunks, `name` key, explicit tarball block) described in the older bullet below.
+- OBSERVED (`manifest.json` at HEAD, v2.0.0): `{base_url: https://github.com/kitcosby/lampy-installer/releases/download/v2.0.0, version: v2.0.0, chunks: 14 entries}` — each chunk uses the `file` key (`lampy-new.tar.part-aa` … `part-an`, 943,718,400 bytes each except the last at 827,123,712) with `sha256` and `size`; there is NO `tarball` block — install-v2 derives the tarball name (`lampy-new.tar`) and size from the chunk list (Option B parser, commit dfb0f202). This supersedes the v1 manifest shape (7 chunks, `name` key, explicit tarball block) described in the older bullet above.
 - OBSERVED (`build-database.sh`, commit abc51f75, 2026-10-07): client-side from-source build with no network, apt, or Docker — compiles PostgreSQL 16.10, TimescaleDB 2.17.2, pgvector 0.8.0, and pgvectorscale 0.9.1 (plus staged pgai 0.12.1 sources) from `/opt/stage/` and `/opt/extensions/` inside the imported image, installs to `/usr/local/pgsql/`, and initializes PGDATA at `/var/lib/postgresql/data/`. install-v2 fetches this script from the repo at the manifest tag when it is not bundled alongside (commit c2f082e2).
 - OBSERVED (`setup-forum-v2.py`, commit 9dd7832f, 2026-10-07): called by install-v2 after the database build — patches `/etc/supervisor/conf.d/lampy.conf` (supervisorctl sections and `[program:forum]` when missing), creates the `forum` PostgreSQL role with a generated password, loads `/opt/forum/schema.sql`, generates `FORUM_SECRET_KEY`, and writes secrets to `/root/.lampy-forum-secrets` (600, root only). Idempotent.
 - OBSERVED (`install-v2.ps1` step 2b, commits 9dd7832f / be5b24b8, 2026-10-07/10): on fresh installs the installer refreshes the Bible website from `https://raw.githubusercontent.com/kitcosby/bible-project/master/website` — it downloads `app_v2.py` and `papyrus-tile.png` and copies them into `/opt/bible/website/` in the distro (an earlier draft comment named the old account; the code URL is `kitcosby/bible-project`). This is a new cross-repository flow: lampy-installer → bible-project.
 - OBSERVED (local git log at 237e12d; GitHub API): v1.1.4 (NSIS window output via nsExec, service-check retries), v1.1.5 (supervisord daemon mode, idempotent boot script), v1.1.6 (quoted-password detector — repair prompts on Toetop), v1.1.7 (NSIS window output, retries), v1.1.8 (boot-file version check in repair), v1.1.9 (remove redundant mkdir), `-Force` on `Register-ScheduledTask` (step-4 re-run fix), and v1.1.10 (`237e12d`): repair skips download, uninstall task-safety. The local commits 3cedb56–237e12d (v1.1.4–v1.1.10) are absent from GitHub main; note GitHub main (`2845fb5d`) is a divergent branch that carries its own v1.1.5/v1.1.6/v1.1.9-labeled commits, so the two mains will not fast-forward. Resolving the code divergence (merge vs force-push) is Kit's decision; this doc describes the local v1.1.10 code.
+- OBSERVED (`install-v2.ps1` at HEAD 52df03a9, step 10 header and the pre-sign-in block, commits bae48852 / 3b8410c6 / 451917a9, 2026-11-03): step 10 registers the logon boot task as before; the pre-sign-in tasks `LampyStackBoot` and `LampyNetRebind` (added 2026-11-02) are an OPTIONAL update (Kit 2026-11-03) registered only with `-WithBootTasks` or an interactive yes at the prompt. Both tasks use a shared principal (installing user, S4U logon, highest available, hidden, IgnoreNew). `LampyStackBoot` triggers at startup and runs `wscript.exe run-hidden.vbs`, which launches `wsl.exe -d <DistroName> -u root /usr/local/bin/lampy-stack-start.sh` with no console window. `LampyNetRebind` triggers at startup with a 2-minute delay and runs `rebind-portproxy.cmd` (written to the install directory): it reads the current tailnet IPv4 from `tailscale.exe ip -4` (exits quietly if none) and re-applies the portproxy rule (delete + add, listen port 80 on the tailnet address, connect 127.0.0.1 port 80) because IP Helper does not reliably bind the listener at boot. `lampy-stack-start.sh` is copied into the distro (fetched from the repo at the release tag when not bundled). Definitions were captured from the live tasks verified on the 2026-11-01 cold-start test.
+- OBSERVED (`lampy-stack-start.sh` at HEAD): starts PostgreSQL first — `pg_ctl -D /var/lib/postgresql/data status` check, and only if not running, `pg_ctl start` with the log at `/var/lib/postgresql/data/server.log` (stand-down: an already-running PostgreSQL is left alone) — then `exec /usr/local/bin/lampy-boot.sh keepalive`, whose supervisord keepalive holds the WSL distro open. PostgreSQL is client-side (not a supervisord program).
+- OBSERVED (`uninstall.ps1` at HEAD): the companion boot tasks `LampyStackBoot` and `LampyNetRebind` are removed whenever present, without the distro-name command-line check used for the main task (their action arguments contain no distro name — it lives inside `run-hidden.vbs` — and their names are Lampy-specific).
+- OBSERVED (`wsl-envfix.py` at HEAD): `BOOT_VERSION = 3`; the `lampy-boot.sh` template it writes wraps the supervisorctl status check-and-start in `( flock -w 30 200 || exit 1; ... ) 200>/var/run/lampy-boot.lock`, and the daemonized supervisord closes the lock fd (`200>&-`) so it does not hold the lock for its lifetime — the v3 flock guard against two overlapping boot runs both starting supervisord (live incident 2026-09-29, commit 52df03a9).
+- OBSERVED (`setup-forum-v2.py` at HEAD, commit 42d76ce3): the forum setup now replaces a legacy single `[program:pgai-worker]` supervisor section with the two split workers `[program:pgai-worker-rtheory]` and `[program:pgai-worker-bible]` — "rtheory and bible embed separately; definitions as on the live stack".
 
 ## Relationship to the other repo
 
